@@ -98,12 +98,14 @@ def split_and_keep_edge_piece(polygon, split_line, edge_line, edge_buffer, min_a
     return (kept_piece, removed_pieces)
 
 
-def find_best_local_cut(polygon, edge_line, step, max_width, simplify_tolerance, angle_threshold, min_parallel_cos, split_extension, edge_buffer, min_area_after_split, min_removed_area, max_removed_area_ratio, local_direction_delta, max_cut_distance_to_edge, min_valid_ratio, _measurement_plan=None, _edge_area=None):
+def find_best_local_cut(polygon, edge_line, step, max_width, simplify_tolerance, angle_threshold, min_parallel_cos, split_extension, edge_buffer, min_area_after_split, min_removed_area, max_removed_area_ratio, local_direction_delta, max_cut_distance_to_edge, min_valid_ratio, _measurement_plan=None, _edge_area=None, current_measurements=None):
     if _measurement_plan is None:
         _measurement_plan = prepare_measurement_plan(edge_line, step, max_width)
     if _edge_area is None:
         _edge_area = edge_line.buffer(edge_buffer)
-    current_width = estimate_width_from_narrow_measurements(measure_with_plan(_measurement_plan, polygon), lower_quantile=0.15, upper_quantile=0.70)['width_px']
+    if current_measurements is None:
+        current_measurements = measure_with_plan(_measurement_plan, polygon)
+    current_width = estimate_width_from_narrow_measurements(current_measurements, lower_quantile=0.15, upper_quantile=0.70)['width_px']
     simplified = polygon.simplify(tolerance=simplify_tolerance, preserve_topology=True)
     if not simplified.is_valid:
         simplified = simplified.buffer(0)
@@ -160,7 +162,7 @@ def iterative_local_cuts(polygon, edge_line, step=10, max_width=120, max_cuts=5,
     current_measurements = measure_with_plan(measurement_plan, current_polygon)
     current_quality = width_quality(current_measurements)
     for _ in range(max_cuts):
-        best_cut = find_best_local_cut(polygon=current_polygon, edge_line=edge_line, step=step, max_width=max_width, simplify_tolerance=simplify_tolerance, angle_threshold=angle_threshold, min_parallel_cos=min_parallel_cos, split_extension=split_extension, edge_buffer=edge_buffer, min_area_after_split=min_area_after_split, min_removed_area=min_removed_area, max_removed_area_ratio=max_removed_area_ratio, local_direction_delta=local_direction_delta, max_cut_distance_to_edge=max_cut_distance_to_edge, min_valid_ratio=min_valid_ratio, _measurement_plan=measurement_plan, _edge_area=edge_area)
+        best_cut = find_best_local_cut(polygon=current_polygon, edge_line=edge_line, step=step, max_width=max_width, simplify_tolerance=simplify_tolerance, angle_threshold=angle_threshold, min_parallel_cos=min_parallel_cos, split_extension=split_extension, edge_buffer=edge_buffer, min_area_after_split=min_area_after_split, min_removed_area=min_removed_area, max_removed_area_ratio=max_removed_area_ratio, local_direction_delta=local_direction_delta, max_cut_distance_to_edge=max_cut_distance_to_edge, min_valid_ratio=min_valid_ratio, _measurement_plan=measurement_plan, _edge_area=edge_area, current_measurements=current_measurements)
         if best_cut is None:
             break
         old_rel_mae = current_quality['rel_mae']

@@ -26,8 +26,7 @@ def estimate_width_from_narrow_measurements(measurements, pixel_size_m=0.08, low
         selected_widths = widths
         selected_indices = indices
     else:
-        q_low = np.quantile(widths, lower_quantile)
-        q_high = np.quantile(widths, upper_quantile)
+        q_low, q_high = np.quantile(widths, [lower_quantile, upper_quantile])
         mask = (widths >= q_low) & (widths <= q_high)
         selected_widths = widths[mask]
         selected_indices = indices[mask]
@@ -98,19 +97,22 @@ def measure_with_plan(plan, polygon):
         nx, ny = plan.normals[i]
         best_segment = None
         best_distance = float('inf')
-        for segment in iter_lines_from_intersection(intersection):
-            coords = list(segment.coords)
-            if len(coords) < 2:
-                continue
-            t_values = [(x - cx) * nx + (y - cy) * ny for x, y in coords]
-            t_min, t_max = min(t_values), max(t_values)
-            if t_min <= 0 <= t_max:
-                best_segment = segment
-                break
-            distance_to_center = min(abs(t_min), abs(t_max))
-            if distance_to_center < best_distance:
-                best_distance = distance_to_center
-                best_segment = segment
+        if isinstance(intersection, LineString) and not intersection.is_empty:
+            best_segment = intersection
+        else:
+            for segment in iter_lines_from_intersection(intersection):
+                coords = list(segment.coords)
+                if len(coords) < 2:
+                    continue
+                t_values = [(x - cx) * nx + (y - cy) * ny for x, y in coords]
+                t_min, t_max = min(t_values), max(t_values)
+                if t_min <= 0 <= t_max:
+                    best_segment = segment
+                    break
+                distance_to_center = min(abs(t_min), abs(t_max))
+                if distance_to_center < best_distance:
+                    best_distance = distance_to_center
+                    best_segment = segment
         measurements.append({
             'distance_along_edge': float(plan.distances[i]),
             'center': (float(cx), float(cy)),

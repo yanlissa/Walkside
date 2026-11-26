@@ -1,11 +1,11 @@
 import math
+from functools import lru_cache
 
 import cv2
 import numpy as np
 import shapely
 from shapely import affinity
 from shapely.geometry import LineString
-from shapely.ops import nearest_points
 from skimage.morphology import skeletonize
 
 from pipeline.width.polygons import polygon_parts
@@ -142,14 +142,19 @@ def trace_cycle_skeleton(skeleton_pixels):
 
 
 def build_polygon_skeleton_lines(polygon, pad=5, min_line_length=3.0):
+    return list(_build_polygon_skeleton_lines(polygon, pad, min_line_length))
+
+
+@lru_cache(maxsize=16)
+def _build_polygon_skeleton_lines(polygon, pad, min_line_length):
     mask, offset = polygon_to_local_mask(polygon=polygon, pad=pad)
     if mask is None:
-        return []
+        return ()
     skeleton = skeletonize(mask > 0)
     rows, cols = np.where(skeleton)
     skeleton_pixels = set(zip(rows.tolist(), cols.tolist()))
     if not skeleton_pixels:
-        return []
+        return ()
     degree = {pixel: len(get_skeleton_neighbors(pixel, skeleton_pixels)) for pixel in skeleton_pixels}
     node_pixels = {pixel for pixel, deg in degree.items() if deg != 2}
     skeleton_lines = []
@@ -174,7 +179,7 @@ def build_polygon_skeleton_lines(polygon, pad=5, min_line_length=3.0):
             line = LineString(coords)
             if line.length >= min_line_length:
                 skeleton_lines.append(line)
-    return skeleton_lines
+    return tuple(skeleton_lines)
 
 
 def approximate_axis_lines(skeleton_lines, simplify_tolerance=8.0, min_segment_length=8.0):
@@ -269,7 +274,7 @@ def evaluate_translation_against_axis(edge_line, axis_segments, dx, dy, edge_ste
         if not usable_indices or not len(axis_geoms):
             continue
         dirs = np.asarray([directions[i] for i in usable_indices], dtype=float)
-        midpoints = np.asarray([group[i].interpolate(0.5, normalized=True) for i in usable_indices], dtype=object)
+        midpoints = shapely.line_interpolate_point(np.asarray(group, dtype=object)[usable_indices], 0.5, normalized=True)
         dots = np.abs(dirs[:, 0, None] * axis_dirs[None, :, 0] + dirs[:, 1, None] * axis_dirs[None, :, 1])
         eligible = dots >= min_parallel_cos
         distances = np.full(dots.shape, np.inf, dtype=float)
@@ -277,15 +282,15 @@ def evaluate_translation_against_axis(edge_line, axis_segments, dx, dy, edge_ste
         eligible &= distances <= max_match_distance
         scores = np.where(eligible, dots * 10.0 - distances / max(max_match_distance, 1), -np.inf)
         best_axis = scores.argmax(axis=1)
-        for row, group_index in enumerate(usable_indices):
+        valid_rows = np.flatnonzero(scores[np.arange(len(best_axis)), best_axis] > -1e18)
+        axis_points = shapely.get_point(shapely.shortest_line(midpoints[valid_rows], axis_geoms[best_axis[valid_rows]]), 1)
+        for row, axis_point in zip(valid_rows, axis_points):
+            group_index = usable_indices[row]
             ai = int(best_axis[row])
             score = float(scores[row, ai])
-            if not score > -1e18:
-                continue
             edge_segment = group[group_index]
             edge_midpoint = midpoints[row]
             axis_segment = axis_geoms[ai]
-            _, axis_point = nearest_points(edge_midpoint, axis_segment)
             matches.append({
                 'edge_segment': edge_segment, 'axis_segment': axis_segment,
                 'edge_point': edge_midpoint, 'axis_point': axis_point,
@@ -299,65 +304,95 @@ def evaluate_translation_against_axis(edge_line, axis_segments, dx, dy, edge_ste
     mean_distance = float(np.mean([m['distance'] for m in matches]))
     return {'translated_edge': translated_edge, 'edge_segments': edge_segments, 'matches': matches, 'coverage_ratio': float(coverage_ratio), 'mean_dot': mean_dot, 'mean_distance': mean_distance}
 
-
-def _evaluate_compact_scored_translation_candidate(
-    edge_line, axis_segments, axis_data, candidate,
-    edge_step, max_match_distance, min_parallel_cos, shift_length_weight,
-):
-    translated_edge = translate_edge_line(edge_line=edge_line, dx=candidate['dx'], dy=candidate['dy'])
-    if translated_edge is None or translated_edge.is_empty:
-        return None
-    dense_edge = densify_line(line=translated_edge, step=edge_step)
-    if dense_edge is None:
-        return None
-    coords = np.asarray(dense_edge.coords, dtype=float)
-    if len(coords) < 2:
-        return None
-    starts = coords[:-1]
-    ends = coords[1:]
+def _evaluate_compact_scored_translation_candidates(edge_line, axis_data, candidates, edge_step, max_match_distance, min_parallel_cos, shift_length_weight):
+    if not candidates:
+        return []
+    edge_line = get_representative_line(edge_line)
+    if edge_line is None or edge_line.is_empty:
+        return [None] * len(candidates)
+    coords = np.asarray(edge_line.coords, dtype=float)
+    coords = np.matmul(np.eye(coords.shape[1]), coords.T).T
+    offsets = np.zeros((len(candidates), coords.shape[1]), dtype=float)
+    offsets[:, 0] = [candidate['dx'] for candidate in candidates]
+    offsets[:, 1] = [candidate['dy'] for candidate in candidates]
+    translated = shapely.linestrings(coords[None, :, :] + offsets[:, None, :])
+    line_lengths = shapely.length(translated)
+    usable_lines = line_lengths > 0
+    distances = [np.arange(0, length + 1e-06, edge_step) if usable else np.empty(0) for length, usable in zip(line_lengths, usable_lines)]
+    counts = [len(values) for values in distances]
+    points = shapely.line_interpolate_point(np.repeat(translated, counts), np.concatenate(distances))
+    point_coords = shapely.get_coordinates(points)
+    ends = shapely.get_coordinates(shapely.line_interpolate_point(translated, line_lengths))
+    starts_list = []
+    ends_list = []
+    segment_counts = []
+    offset = 0
+    for index, count in enumerate(counts):
+        values = point_coords[offset:offset + count]
+        offset += count
+        if usable_lines[index] and (not count or not np.array_equal(values[-1], ends[index])):
+            values = np.vstack((values, ends[index]))
+        starts_list.append(values[:-1])
+        ends_list.append(values[1:])
+        segment_counts.append(max(0, len(values) - 1))
+    starts = np.concatenate(starts_list)
+    ends = np.concatenate(ends_list)
+    candidate_ids = np.repeat(np.arange(len(candidates)), segment_counts)
     delta = ends - starts
     lengths = np.hypot(delta[:, 0], delta[:, 1])
     usable = lengths > 0
-    if not np.any(usable):
-        return None
     starts = starts[usable]
     ends = ends[usable]
     delta = delta[usable]
     lengths = lengths[usable]
+    candidate_ids = candidate_ids[usable]
     dirs = delta / lengths[:, None]
-    midpoints = shapely.points((starts + ends) * 0.5)
+    midpoint_coords = (starts + ends) * 0.5
+    midpoints = shapely.points(midpoint_coords)
     axis_geoms, axis_dirs = axis_data
-    if not len(axis_geoms):
-        coverage_ratio = 0.0
-        mean_dot = 0.0
-        mean_distance = None
-    else:
-        dots = np.abs(dirs[:, 0, None] * axis_dirs[None, :, 0] + dirs[:, 1, None] * axis_dirs[None, :, 1])
-        eligible = dots >= min_parallel_cos
-        distances = np.full(dots.shape, np.inf, dtype=float)
-        shapely.distance(midpoints[:, None], axis_geoms[None, :], out=distances, where=eligible)
-        eligible &= distances <= max_match_distance
-        scores = np.where(eligible, dots * 10.0 - distances / max(max_match_distance, 1), -np.inf)
-        best_axis = scores.argmax(axis=1)
-        rows = np.arange(len(best_axis))
-        valid = scores[rows, best_axis] > -1e18
+    matched = np.zeros(len(lengths), dtype=bool)
+    matched_dots = np.empty(len(lengths), dtype=float)
+    matched_distances = np.empty(len(lengths), dtype=float)
+    if len(axis_geoms):
+        bounds = shapely.bounds(axis_geoms)
+        lower_bounds = np.nextafter(bounds[:, :2] - max_match_distance, -np.inf)
+        upper_bounds = np.nextafter(bounds[:, 2:] + max_match_distance, np.inf)
+        batch_rows = max(1, 65536 // len(axis_geoms))
+        for offset in range(0, len(lengths), batch_rows):
+            group_dirs = dirs[offset:offset + batch_rows]
+            dots = np.abs(group_dirs[:, 0, None] * axis_dirs[None, :, 0] + group_dirs[:, 1, None] * axis_dirs[None, :, 1])
+            eligible = dots >= min_parallel_cos
+            xy = midpoint_coords[offset:offset + batch_rows]
+            eligible &= (xy[:, 0, None] >= lower_bounds[None, :, 0]) & (xy[:, 0, None] <= upper_bounds[None, :, 0])
+            eligible &= (xy[:, 1, None] >= lower_bounds[None, :, 1]) & (xy[:, 1, None] <= upper_bounds[None, :, 1])
+            distances = np.full(dots.shape, np.inf, dtype=float)
+            shapely.distance(midpoints[offset:offset + batch_rows, None], axis_geoms[None, :], out=distances, where=eligible)
+            eligible &= distances <= max_match_distance
+            scores = np.where(eligible, dots * 10.0 - distances / max(max_match_distance, 1), -np.inf)
+            best_axis = scores.argmax(axis=1)
+            rows = np.arange(len(best_axis))
+            valid = scores[rows, best_axis] > -1e18
+            matched[offset:offset + len(valid)] = valid
+            matched_dots[offset:offset + len(valid)] = dots[rows, best_axis]
+            matched_distances[offset:offset + len(valid)] = distances[rows, best_axis]
+    output = []
+    segment_counts = np.bincount(candidate_ids, minlength=len(candidates))
+    offset = 0
+    for candidate, count in zip(candidates, segment_counts):
+        count = int(count)
+        if not count:
+            output.append(None)
+            continue
+        valid = matched[offset:offset + count]
         matched_count = int(np.count_nonzero(valid))
-        coverage_ratio = matched_count / len(lengths)
-        if matched_count == 0:
-            mean_dot = 0.0
-            mean_distance = None
-        else:
-            valid_rows = rows[valid]
-            valid_axis = best_axis[valid]
-            mean_dot = float(np.mean(dots[valid_rows, valid_axis]))
-            mean_distance = float(np.mean(distances[valid_rows, valid_axis]))
-    if mean_distance is None:
-        mean_distance_norm = 1.0
-    else:
-        mean_distance_norm = mean_distance / max(max_match_distance, 1)
-    score = 2.0 * coverage_ratio + 0.8 * mean_dot - 0.6 * mean_distance_norm - shift_length_weight * candidate['shift_length'] - 0.1 * candidate['shift_std'] / max(edge_step, 1)
-    return {**candidate, 'coverage_ratio': float(coverage_ratio), 'mean_dot': mean_dot, 'mean_distance': mean_distance, 'global_score': float(score)}
-
+        coverage_ratio = matched_count / count
+        mean_dot = float(np.mean(matched_dots[offset:offset + count][valid])) if matched_count else 0.0
+        mean_distance = float(np.mean(matched_distances[offset:offset + count][valid])) if matched_count else None
+        mean_distance_norm = 1.0 if mean_distance is None else mean_distance / max(max_match_distance, 1)
+        score = 2.0 * coverage_ratio + 0.8 * mean_dot - 0.6 * mean_distance_norm - shift_length_weight * candidate['shift_length'] - 0.1 * candidate['shift_std'] / max(edge_step, 1)
+        offset += count
+        output.append({**candidate, 'coverage_ratio': float(coverage_ratio), 'mean_dot': mean_dot, 'mean_distance': mean_distance, 'global_score': float(score)})
+    return output
 
 def _evaluate_scored_translation_candidate(
     edge_line, axis_segments, axis_data, candidate,
@@ -381,7 +416,30 @@ def _evaluate_scored_translation_candidate(
     return {**candidate, **evaluation, 'global_score': float(score)}
 
 
-def estimate_best_global_translation_from_axis(edge_line, axis_segments, edge_step=10, max_candidate_distance=220, max_match_distance=120, min_parallel_cos=0.75, shift_cluster_radius=12, max_candidates=250, shift_length_weight=0.001, translation_pool=None):
+def estimate_best_global_translation_from_axis(edge_line, axis_segments, edge_step=10, max_candidate_distance=220, max_match_distance=120, min_parallel_cos=0.75, shift_cluster_radius=12, max_candidates=250, shift_length_weight=0.001, translation_pool=None, return_details=True):
+    params = (edge_line, tuple(axis_segments), edge_step, max_candidate_distance, max_match_distance, min_parallel_cos, shift_cluster_radius, max_candidates, shift_length_weight)
+    if translation_pool is None:
+        result = _estimate_best_global_translation_from_axis(*params)
+    else:
+        cache = translation_pool.translation_cache
+        if params not in cache:
+            cache[params] = _estimate_best_global_translation_from_axis(*params, translation_pool=translation_pool)
+            if len(cache) > 16:
+                cache.popitem(last=False)
+        else:
+            cache.move_to_end(params)
+        result = cache[params]
+    if return_details and result is not None and 'matches' not in result:
+        result = _evaluate_scored_translation_candidate(
+            edge_line, params[1], _prepare_axis_data(params[1]), result,
+            edge_step, max_match_distance, min_parallel_cos, shift_length_weight,
+        )
+        if translation_pool is not None:
+            cache[params] = result
+    return result
+
+
+def _estimate_best_global_translation_from_axis(edge_line, axis_segments, edge_step, max_candidate_distance, max_match_distance, min_parallel_cos, shift_cluster_radius, max_candidates, shift_length_weight, translation_pool=None):
     dense_edge = densify_line(line=edge_line, step=edge_step)
     if dense_edge is None:
         return None
@@ -437,17 +495,34 @@ def estimate_best_global_translation_from_axis(edge_line, axis_segments, edge_st
         return None
     candidates = []
     for cluster in clusters.values():
-        dxs = np.array(cluster['dxs'], dtype=float)
-        dys = np.array(cluster['dys'], dtype=float)
-        dots = np.array(cluster['dots'], dtype=float)
-        distances = np.array(cluster['distances'], dtype=float)
-        dx = float(np.median(dxs))
-        dy = float(np.median(dys))
-        residuals = np.sqrt((dxs - dx) ** 2 + (dys - dy) ** 2)
-        shift_std = float(np.median(residuals))
+        count = len(cluster['dxs'])
+        if count == 1:
+            dx = cluster['dxs'][0] + 0.0
+            dy = cluster['dys'][0] + 0.0
+            shift_std = 0.0
+            mean_dot = cluster['dots'][0] + 0.0
+            mean_distance = cluster['distances'][0] + 0.0
+        else:
+            dxs = np.array(cluster['dxs'], dtype=float)
+            dys = np.array(cluster['dys'], dtype=float)
+            if count == 2:
+                dx = float((dxs[0] + dxs[1]) / 2.0)
+                dy = float((dys[0] + dys[1]) / 2.0)
+            else:
+                dx = float(np.median(dxs))
+                dy = float(np.median(dys))
+            residuals = np.sqrt((dxs - dx) ** 2 + (dys - dy) ** 2)
+            if count == 2:
+                shift_std = float((residuals[0] + residuals[1]) / 2.0)
+                mean_dot = (cluster['dots'][0] + cluster['dots'][1]) / 2.0
+                mean_distance = (cluster['distances'][0] + cluster['distances'][1]) / 2.0
+            else:
+                shift_std = float(np.median(residuals))
+                mean_dot = float(np.mean(cluster['dots']))
+                mean_distance = float(np.mean(cluster['distances']))
         shift_length = float(math.hypot(dx, dy))
-        seed_score = len(dxs) * 2.0 + float(np.mean(dots)) * 5.0 - float(np.mean(distances)) / max(max_candidate_distance, 1) - shift_length_weight * shift_length - 0.05 * shift_std / max(edge_step, 1)
-        candidates.append({'dx': dx, 'dy': dy, 'shift_length': shift_length, 'shift_std': shift_std, 'seed_score': seed_score, 'cluster_count': len(dxs)})
+        seed_score = count * 2.0 + mean_dot * 5.0 - mean_distance / max(max_candidate_distance, 1) - shift_length_weight * shift_length - 0.05 * shift_std / max(edge_step, 1)
+        candidates.append({'dx': dx, 'dy': dy, 'shift_length': shift_length, 'shift_std': shift_std, 'seed_score': seed_score, 'cluster_count': count})
     candidates = sorted(candidates, key=lambda item: item['seed_score'], reverse=True)[:max_candidates]
     if translation_pool is not None and translation_pool.should_parallelize(len(candidates)):
         return translation_pool.evaluate_best(
@@ -459,25 +534,19 @@ def estimate_best_global_translation_from_axis(edge_line, axis_segments, edge_st
             max_match_distance=max_match_distance,
             min_parallel_cos=min_parallel_cos,
             shift_length_weight=shift_length_weight,
+            return_details=False,
         )
+    items = _evaluate_compact_scored_translation_candidates(
+        edge_line, axis_data, candidates,
+        edge_step, max_match_distance, min_parallel_cos, shift_length_weight,
+    )
     best = None
     best_score = -1e+18
-    for candidate in candidates:
-        item = _evaluate_compact_scored_translation_candidate(
-            edge_line, axis_segments, axis_data, candidate,
-            edge_step, max_match_distance, min_parallel_cos, shift_length_weight,
-        )
+    for item in items:
         if item is not None and item['global_score'] > best_score:
             best_score = item['global_score']
             best = item
-    if best is None:
-        return None
-    return _evaluate_scored_translation_candidate(
-        edge_line, axis_segments, axis_data, best,
-        edge_step, max_match_distance, min_parallel_cos, shift_length_weight,
-    )
-
-
+    return best
 
 def translate_edge_line(edge_line, dx, dy):
     edge_line = get_representative_line(edge_line)

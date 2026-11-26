@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import multiprocessing as mp
 import sys
+from collections import OrderedDict
 from concurrent.futures import ProcessPoolExecutor, as_completed
 from typing import Any
 
@@ -10,15 +11,15 @@ def _evaluate_candidate_batch(
     edge_line, axis_segments, axis_data, indexed_candidates,
     edge_step, max_match_distance, min_parallel_cos, shift_length_weight,
 ):
-    from pipeline.width.skeleton import _evaluate_compact_scored_translation_candidate
+    from pipeline.width.skeleton import _evaluate_compact_scored_translation_candidates
 
+    items = _evaluate_compact_scored_translation_candidates(
+        edge_line, axis_data, [candidate for _, candidate in indexed_candidates],
+        edge_step, max_match_distance, min_parallel_cos, shift_length_weight,
+    )
     best = None
     best_score = -1e+18
-    for candidate_index, candidate in indexed_candidates:
-        item = _evaluate_compact_scored_translation_candidate(
-            edge_line, axis_segments, axis_data, candidate,
-            edge_step, max_match_distance, min_parallel_cos, shift_length_weight,
-        )
+    for (candidate_index, _), item in zip(indexed_candidates, items):
         if item is not None and item['global_score'] > best_score:
             best_score = item['global_score']
             best = (candidate_index, item)
@@ -45,6 +46,7 @@ class TranslationCandidatePool:
         if sys.platform == 'win32' and workers > 61:
             raise ValueError('ProcessPoolExecutor supports at most 61 workers on Windows.')
         self.workers = workers
+        self.translation_cache = OrderedDict()
         self._executor: ProcessPoolExecutor | None = None
         self._active = False
         self._closed = False
@@ -75,7 +77,7 @@ class TranslationCandidatePool:
 
     def evaluate_best(
         self, *, edge_line, axis_segments, axis_data, candidates,
-        edge_step, max_match_distance, min_parallel_cos, shift_length_weight,
+        edge_step, max_match_distance, min_parallel_cos, shift_length_weight, return_details=True,
     ) -> dict[str, Any] | None:
         if not self.should_parallelize(len(candidates)):
             raise RuntimeError('Small candidate lists must use the sequential path.')
@@ -107,8 +109,10 @@ class TranslationCandidatePool:
             raise
         if best is None:
             return None
-        from pipeline.width.skeleton import _evaluate_scored_translation_candidate
         _, winner = best
+        if not return_details:
+            return winner
+        from pipeline.width.skeleton import _evaluate_scored_translation_candidate
         return _evaluate_scored_translation_candidate(
             edge_line, axis_segments, axis_data, winner,
             edge_step, max_match_distance, min_parallel_cos, shift_length_weight,

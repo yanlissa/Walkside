@@ -18,6 +18,7 @@ from pipeline.width.polygons import build_better_polygons_from_mask_image
 from pipeline.width.skeleton import translate_edge_line
 from pipeline.width.sqlite_progress import SQLiteWidthProgress
 
+import cv2
 import numpy as np
 import shapely
 
@@ -33,10 +34,7 @@ STATUS_TEXT = {
 }
 
 
-def reliable_translation_result(result, foreground, known, pixel_size_m):
-    if result.get('width_m') is None:
-        return False
-    edge_result = result.get('simplified_result', {}).get('edge_result', {})
+def reliable_translation_support(edge_result, foreground, known, pixel_size_m):
     info = edge_result.get('assign_info', {})
     line = edge_result.get('translated_edge_line')
     if line is None:
@@ -44,8 +42,6 @@ def reliable_translation_result(result, foreground, known, pixel_size_m):
     if line is None or line.is_empty or line.length <= 0:
         return False
     if (info.get('mean_dot') or 0.0) < 0.95 or info.get('mean_distance') is None:
-        return False
-    if info['mean_distance'] * pixel_size_m > max(1.0, 0.8 * result['width_m']):
         return False
     if np.hypot(info.get('shift_dx') or 0.0, info.get('shift_dy') or 0.0) * pixel_size_m > 20.0:
         return False
@@ -58,6 +54,18 @@ def reliable_translation_result(result, foreground, known, pixel_size_m):
     supported = sample_mask(foreground, centers, False).astype(bool) & observed
     if np.sum(np.diff(bounds) * supported) < 0.65 * line.length:
         return False
+    return True
+
+
+def reliable_translation_result(result, foreground, known, pixel_size_m):
+    if result.get('width_m') is None:
+        return False
+    edge_result = result.get('simplified_result', {}).get('edge_result', {})
+    if not reliable_translation_support(edge_result, foreground, known, pixel_size_m):
+        return False
+    info = edge_result.get('assign_info', {})
+    if info['mean_distance'] * pixel_size_m > max(1.0, 0.8 * result['width_m']):
+        return False
     widths = np.array([m['width_px'] for m in result.get('measurements', []) if m.get('width_px') is not None], dtype=float)
     if len(widths) < 3 or len(widths) < 0.65 * len(result.get('measurements', [])):
         return False
@@ -66,7 +74,7 @@ def reliable_translation_result(result, foreground, known, pixel_size_m):
     return bool(np.median(np.abs(selected - middle)) <= 0.35 * middle)
 
 
-def calculate_width_for_edge(edge, sidewalk_polygons, crosswalk_polygons=None, crosswalk_min_ratio=0.3, crosswalk_tolerance=0.0, edge_buffer=10, max_distance=50, step=10, max_width=120, fallback_to_nearest=True, strong_simplify_tolerance=20, angle_threshold=0.0, min_parallel_cos=0.75, split_extension=5, edge_buffer_for_keep=5, min_area_after_split=20, min_removed_area=50, max_removed_area_ratio=0.75, max_cuts=5, min_rel_mae_improvement=0.03, min_valid_ratio=0.5, min_valid_ratio_keep=0.8, local_direction_delta=25.0, max_cut_distance_to_edge=120.0, min_crosswalk_width_m=3.5, pixel_size_m=0.08, translation_pool=None, holes_tree=None, fixed_shift=None):
+def calculate_width_for_edge(edge, sidewalk_polygons, crosswalk_polygons=None, crosswalk_min_ratio=0.3, crosswalk_tolerance=0.0, edge_buffer=10, max_distance=50, step=10, max_width=120, fallback_to_nearest=True, strong_simplify_tolerance=20, angle_threshold=0.0, min_parallel_cos=0.75, split_extension=5, edge_buffer_for_keep=5, min_area_after_split=20, min_removed_area=50, max_removed_area_ratio=0.75, max_cuts=5, min_rel_mae_improvement=0.03, min_valid_ratio=0.5, min_valid_ratio_keep=0.8, local_direction_delta=25.0, max_cut_distance_to_edge=120.0, min_crosswalk_width_m=3.5, pixel_size_m=0.08, translation_pool=None, holes_tree=None, fixed_shift=None, translation_masks=None):
     edge_line = edge_to_linestring(edge)
     crosswalk_target = {'use_crosswalk': False, 'crosswalk_ratio': 0.0, 'crosswalk_polygon': None, 'crosswalk_line': None}
 
@@ -119,6 +127,8 @@ def calculate_width_for_edge(edge, sidewalk_polygons, crosswalk_polygons=None, c
 
     original_polygon = simplified_result['polygon']
     edge_result = simplified_result['edge_result']
+    if translation_masks is not None and not reliable_translation_support(edge_result, translation_masks[0], translation_masks[1], pixel_size_m):
+        return {'width_m': None}
     work_line = get_width_work_line_from_edge_result(edge_result)
 
     multi_cut_result = iterative_local_cuts(
@@ -340,8 +350,11 @@ def calculate_widths_for_edges(
         width_result = calculate_width_for_edge(edge=edge, sidewalk_polygons=edge_polygons, holes_tree=edge_holes, fixed_shift=shift, **width_parameters)
 
         if joint_shift and width_result.get('width_m') is None:
-            fallback = calculate_width_for_edge(edge=edge, sidewalk_polygons=sidewalk_polygons, holes_tree=holes_tree, **width_parameters)
-            foreground = np.any([np.all(mask_rgb == color, axis=2) for color in target_colors], axis=0)
+            foreground = np.zeros(mask_rgb.shape[:2], dtype=bool)
+            for color in target_colors:
+                color = np.array(color, dtype=np.uint8)
+                foreground |= cv2.inRange(mask_rgb, color, color).astype(bool)
+            fallback = calculate_width_for_edge(edge=edge, sidewalk_polygons=sidewalk_polygons, holes_tree=holes_tree, translation_masks=(foreground, known_mask), **width_parameters)
             if reliable_translation_result(fallback, foreground, known_mask, pixel_size_m):
                 info = fallback['simplified_result']['edge_result']['assign_info']
                 shift = (info['shift_dx'], info['shift_dy'])

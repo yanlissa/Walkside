@@ -1,5 +1,6 @@
 import numpy as np
-from scipy.ndimage import distance_transform_edt
+import shapely
+from scipy.ndimage import distance_transform_edt, find_objects, label
 from scipy.optimize import least_squares
 from shapely.ops import unary_union
 
@@ -24,21 +25,28 @@ NATIVE_PARAMETERS = dict(
 )
 
 
+def mask_distance_transform(binary):
+    labels, _ = label(binary)
+    result = np.zeros(binary.shape)
+    for component_index, bounds in enumerate(find_objects(labels), 1):
+        region = tuple(slice(max(0, item.start - 1), min(size, item.stop + 1)) for item, size in zip(bounds, binary.shape))
+        values = distance_transform_edt(binary[region])
+        selected = labels[region] == component_index
+        result[region][selected] = values[selected]
+    return result
+
+
 def stations(line):
     p = np.asarray(line.coords)
     vs = np.r_[0, np.cumsum(np.linalg.norm(np.diff(p, axis=0), axis=1))]
     s = np.unique(np.r_[np.arange(0, line.length + 1e-8, 10.0), vs, line.length])
     s = s[np.r_[True, np.diff(s) > 1e-7]]
-    xy = np.array(
-        [[line.interpolate(float(x)).x, line.interpolate(float(x)).y] for x in s]
-    )
-    tt = []
-    for x in s:
-        a = line.interpolate(max(0, float(x) - 3))
-        b = line.interpolate(min(line.length, float(x) + 3))
-        d = np.array([b.x - a.x, b.y - a.y])
-        tt.append(d / max(np.linalg.norm(d), 1e-10))
-    t = np.array(tt)
+    xy = shapely.get_coordinates(shapely.line_interpolate_point(line, s))
+    a = shapely.get_coordinates(shapely.line_interpolate_point(line, np.maximum(0, s - 3)))
+    b = shapely.get_coordinates(shapely.line_interpolate_point(line, np.minimum(line.length, s + 3)))
+    d = b - a
+    norm = np.sqrt((d[:, None, :] @ d[:, :, None])[:, 0, 0])
+    t = d / np.maximum(norm, 1e-10)[:, None]
     bounds = np.r_[0, (s[:-1] + s[1:]) / 2, line.length]
     w = np.diff(bounds)
     return dict(s=s, xy=xy, t=t, w=w)
@@ -165,7 +173,7 @@ def joint_seed_vectors(line, st, data, pieces, ctx, cfg):
         if int(piece["idx"]) not in data["poly"]:
             continue
         seed = estimate_best_global_translation_from_axis(
-            line, piece["axis_segments"], translation_pool=cfg["translation_pool"], **NATIVE_PARAMETERS
+            line, piece["axis_segments"], translation_pool=cfg["translation_pool"], return_details=False, **NATIVE_PARAMETERS
         )
         if seed is not None:
             candidates.append(np.array([seed["dx"], seed["dy"]]))
@@ -180,15 +188,30 @@ def joint_seed_vectors(line, st, data, pieces, ctx, cfg):
         for k, v in st.items()
     }
     ranked = []
-    for v in unique.values():
-        o = joint_options(ss, v, data, ctx, cfg, k=1)
-        r = np.abs(o["residual"][:, 0])
-        valid = o["valid"][:, 0]
-        score = (
-            float(np.sum(ss["w"] * cfg["pixel_size_m"] * valid * np.maximum(0, 1 - r / 1.5)))
-            - 0.01 * np.linalg.norm(v) * cfg["pixel_size_m"]
-        )
-        ranked.append((score, v))
+    vectors = list(unique.values())
+    cos = np.abs(ss["t"] @ data["t"].T)
+    for start in range(0, len(vectors), 32):
+        batch = vectors[start:start + 32]
+        p = ss["xy"][None, :, :] + np.asarray(batch)[:, None, :]
+        delta = p[:, :, None, :] - data["a"]
+        u = np.clip(np.einsum("vijk,jk->vij", delta, data["d"]) / data["l2"], 0, 1)
+        q = data["a"] + u[:, :, :, None] * data["d"]
+        distance = np.linalg.norm(p[:, :, None, :] - q, axis=3) * cfg["pixel_size_m"]
+        scores = np.where(cos[None, :, :] >= cfg["parallel_cos"], distance, np.inf)
+        jj = np.argsort(scores, axis=2)[:, :, :1]
+        vv, ii = np.arange(len(batch))[:, None, None], np.arange(len(ss["s"]))[None, :, None]
+        target = q[vv, ii, jj]
+        direction = data["t"][jj].copy()
+        direction *= np.where(np.sum(direction * ss["t"][None, :, None, :], axis=3) >= 0, 1.0, -1.0)[:, :, :, None]
+        normal = np.stack([-direction[:, :, :, 1], direction[:, :, :, 0]], axis=3)
+        r = np.abs(np.sum((p[:, :, None, :] - target) * normal, axis=3)[:, :, 0] * cfg["pixel_size_m"])
+        valid = (scores[vv, ii, jj][:, :, 0] <= cfg["capture_m"]) & sample_mask(ctx["known"], p.reshape(-1, 2), False).reshape(p.shape[:2])
+        for position, v in enumerate(batch):
+            score = (
+                float(np.sum(ss["w"] * cfg["pixel_size_m"] * valid[position] * np.maximum(0, 1 - r[position] / 1.5)))
+                - 0.01 * np.linalg.norm(v) * cfg["pixel_size_m"]
+            )
+            ranked.append((score, v))
     ranked.sort(key=lambda x: x[0], reverse=True)
     out = []
     for score, v in ranked:
@@ -205,27 +228,44 @@ def joint_correspondence_chain(st, vector, data, ctx, cfg):
     o = joint_options(st, vector, data, ctx, cfg, k=3)
     beam = [dict(score=0.0, last=None, path=[])]
     w = st["w"] * cfg["pixel_size_m"]
-    for i in range(len(st["s"])):
+    rows, columns = np.nonzero(o["valid"])
+    indices = np.full(o["valid"].shape, -1, dtype=int)
+    indices[rows, columns] = np.arange(len(rows))
+    targets = o["q"][rows, columns]
+    sigmas = o["sigma"][rows, columns]
+    points = st["xy"][rows]
+    block_end = 0
+    active = np.unique(np.r_[rows, rows + 1])
+    for i in active[active < len(st["s"])].tolist():
         successors = []
         for k in range(o["j"].shape[1]):
             if not o["valid"][i, k]:
                 continue
             standardized = abs(o["residual"][i, k]) / o["sigma"][i, k]
             reward = w[i] * (1.2 - 0.2 * min(standardized, 3.0) ** 2)
+            current = indices[i, k]
+            if current >= block_end:
+                block_start, block_end = current, min(current + 32, len(rows))
+                predecessors = [state["last"] for state in beam + successors if state["last"] is not None]
+                ids = np.array(list(range(block_start, block_end)) + [indices[last] for last in predecessors])
+                lookup = {(rows[j], columns[j]): position for position, j in enumerate(ids)}
+                dq = (targets[block_start:block_end, None, :] - targets[ids][None, :, :]) * cfg["pixel_size_m"]
+                dp = (points[block_start:block_end, None, :] - points[ids][None, :, :]) * cfg["pixel_size_m"]
+                differences = dq - dp
+                consistency = np.sqrt((differences[:, :, None, :] @ differences[:, :, :, None])[:, :, 0, 0])
+                gates = np.maximum(1.0, 3 * np.hypot(sigmas[block_start:block_end, None], sigmas[ids][None, :]))
+                directions = (dq[:, :, None, :] @ dp[:, :, :, None])[:, :, 0, 0]
+                invalid = (consistency > gates) | (directions < -0.1)
+                penalties = 0.1 * w[rows[block_start:block_end], None] * np.float_power(consistency / gates, 2)
+            current -= block_start
             best = None
             for state in beam:
                 penalty = 0.0
                 if state["last"] is not None:
-                    last, kk = state["last"]
-                    dq = (o["q"][i, k] - o["q"][last, kk]) * cfg["pixel_size_m"]
-                    dp = (st["xy"][i] - st["xy"][last]) * cfg["pixel_size_m"]
-                    consistency = np.linalg.norm(dq - dp)
-                    gate = max(
-                        1.0, 3 * np.hypot(o["sigma"][i, k], o["sigma"][last, kk])
-                    )
-                    if consistency > gate or dq @ dp < -0.1:
+                    previous = lookup[state["last"]]
+                    if invalid[current, previous]:
                         continue
-                    penalty = 0.1 * w[i] * (consistency / gate) ** 2
+                    penalty = penalties[current, previous]
                 val = state["score"] + reward - penalty
                 if best is None or val > best["score"]:
                     best = dict(score=val, last=(i, k), path=state["path"] + [(i, k)])
@@ -291,18 +331,50 @@ def joint_fit_vector(st, o, path, cfg, vector=None):
     if not observed.any():
         return None, 0
     offset = np.zeros(2) if vector is None else (vector - B @ (B.T @ vector)) * cfg["pixel_size_m"]
+    fit_weights = np.sqrt(weights * len(ids))
 
     def residual(z):
-        return np.r_[np.sqrt(weights * len(ids)) * (A @ (B @ z + offset) - d), 0.01 * z]
+        return np.concatenate((fit_weights * (A @ (B @ z + offset) - d), 0.01 * z))
 
-    fit = least_squares(
-        residual,
-        np.zeros(B.shape[1]),
-        loss="huber",
-        f_scale=cfg["huber_scale"],
-        max_nfev=60,
-    )
-    return (B @ fit.x + offset) / cfg["pixel_size_m"], int(observed.sum())
+    jacobian = np.vstack((fit_weights[:, None] * (A @ B), 0.01 * np.eye(B.shape[1])))
+    z = None
+
+    if B.shape[1] == 1:
+        scale = cfg["huber_scale"]
+        a = np.r_[fit_weights * (A @ B[:, 0]), 0.01]
+        b = np.r_[fit_weights * (A @ offset - d), 0.0]
+        selected = a != 0
+        a, b = a[selected], b[selected]
+        low, high = (-scale - b) / a, (scale - b) / a
+        events = np.r_[np.minimum(low, high), np.maximum(low, high)]
+        ordering = np.argsort(events)
+        boundaries = events[ordering]
+        slopes = np.cumsum(np.r_[a * a, -a * a][ordering])
+        intercepts = -scale * np.sum(np.abs(a)) + np.cumsum(np.r_[a * b + scale * np.abs(a), scale * np.abs(a) - a * b][ordering])
+        roots = np.divide(-intercepts, slopes, out=np.full_like(slopes, np.inf), where=slopes != 0)
+        selected = (roots >= boundaries) & (roots <= np.r_[boundaries[1:], np.inf])
+        if selected.any():
+            z = np.array([roots[selected][0]])
+    else:
+        try:
+            zero = np.zeros(B.shape[1])
+            z = np.linalg.solve(jacobian.T @ jacobian, -jacobian.T @ residual(zero))
+            values = residual(z)
+            active = jacobian[np.abs(values) < cfg["huber_scale"]]
+            z -= np.linalg.solve(active.T @ active, jacobian.T @ np.clip(values, -cfg["huber_scale"], cfg["huber_scale"]))
+        except np.linalg.LinAlgError:
+            z = None
+    if z is None or not np.all(np.abs(jacobian.T @ np.clip(residual(z), -cfg["huber_scale"], cfg["huber_scale"])) < 1e-8):
+        fit = least_squares(
+            residual,
+            np.zeros(B.shape[1]),
+            jac=lambda z: jacobian.copy(),
+            loss="huber",
+            f_scale=cfg["huber_scale"],
+            max_nfev=60,
+        )
+        z = fit.x
+    return (B @ z + offset) / cfg["pixel_size_m"], int(observed.sum())
 
 
 def joint_assess(line, st, vector, data, ctx, cfg, o, path):
@@ -328,10 +400,14 @@ def joint_assess(line, st, vector, data, ctx, cfg, o, path):
     support_m = float(np.sum(st["w"][ids[supported]]) * cfg["pixel_size_m"])
     poly_ids = np.unique(owner[supported])
     polys = [data["poly"][int(k)] for k in poly_ids]
+    buffers = data.setdefault("buffers", {})
+    key = tuple(poly_ids)
+    if polys and key not in buffers:
+        buffers[key] = unary_union(polys).buffer(2)
     moved = translate_edge_line(line, *vector)
     inside = (
         float(
-            moved.intersection(unary_union(polys).buffer(2)).length
+            moved.intersection(buffers[key]).length
             / max(line.length, 1e-9)
         )
         if polys
@@ -419,13 +495,15 @@ def joint_transfer(
         return dict(vector=(0.0, 0.0), status="not_translated", reason="Нет осей в области поиска")
 
     foreground = foreground.astype(bool) & known
-    context = dict(raw=foreground, known=known, dt=distance_transform_edt(foreground))
+    context = dict(raw=foreground, known=known, dt=mask_distance_transform(foreground))
     samples = stations(line)
     candidates = []
     for seed in joint_seed_vectors(line, samples, data, pieces, context, cfg):
         vector = seed.copy()
         rank = 0
+        matched_vector = None
         for _ in range(cfg["max_iterations"]):
+            matched_vector = vector
             options, path = joint_correspondence_chain(samples, vector, data, context, cfg)
             update, rank = joint_fit_vector(samples, options, path, cfg, vector)
             if update is None or np.linalg.norm(update) * pixel_size_m > max_shift_m:
@@ -434,13 +512,15 @@ def joint_transfer(
             vector = update
             if change < cfg["convergence_m"]:
                 break
-        options, path = joint_correspondence_chain(samples, vector, data, context, cfg)
+        if not all(np.linalg.norm(vector - other) * pixel_size_m >= 0.03 for other, _ in candidates):
+            continue
+        if matched_vector is None or not np.array_equal(vector, matched_vector):
+            options, path = joint_correspondence_chain(samples, vector, data, context, cfg)
         score = joint_assess(line, samples, vector, data, context, cfg, options, path)
         if not rank and np.linalg.norm(vector) > 1e-6:
             score["feasible"] = False
             score["reasons"].append("Недостаточно направленных опор")
-        if all(np.linalg.norm(vector - other) * pixel_size_m >= 0.03 for other, _ in candidates):
-            candidates.append((vector, score))
+        candidates.append((vector, score))
 
     zero = np.zeros(2)
     options, path = joint_correspondence_chain(samples, zero, data, context, cfg)

@@ -3,7 +3,7 @@ import numpy as np
 import shapely
 from PIL import Image
 from shapely.affinity import translate
-from shapely.geometry import LineString, MultiLineString, Point, Polygon, box
+from shapely.geometry import LineString, MultiLineString, Point, Polygon
 from shapely.ops import linemerge, unary_union
 from shapely.prepared import prep
 from skimage.morphology import skeletonize
@@ -20,16 +20,10 @@ from pipeline.width.skeleton import (
 
 def exact_component_polygon(binary):
     # Центры пикселей имеют целые координаты.
-    rectangles = []
-    for y in np.flatnonzero(binary.any(axis=1)):
-        padded = np.r_[False, binary[y], False].astype(np.int8)
-        starts = np.flatnonzero(np.diff(padded) == 1)
-        ends = np.flatnonzero(np.diff(padded) == -1)
-        rectangles.extend(
-            box(float(a) - 0.5, float(y) - 0.5, float(b) - 0.5, float(y) + 0.5)
-            for a, b in zip(starts, ends)
-        )
-    return unary_union(rectangles)
+    changes = np.diff(np.pad(binary.astype(np.int8), ((0, 0), (1, 1))), axis=1)
+    ys, starts = np.nonzero(changes == 1)
+    _, ends = np.nonzero(changes == -1)
+    return unary_union(shapely.box(starts - 0.5, ys - 0.5, ends - 0.5, ys + 0.5))
 
 
 def trace_exact_skeleton(binary, offset):
@@ -134,9 +128,7 @@ SIMPLE_CFG = dict(
 
 
 def section_frame(line, s_px, delta_px):
-    p = np.array(line.interpolate(float(s_px)).coords[0])
-    a = np.array(line.interpolate(max(0, s_px - delta_px)).coords[0])
-    b = np.array(line.interpolate(min(line.length, s_px + delta_px)).coords[0])
+    p, a, b = shapely.get_coordinates(shapely.line_interpolate_point(line, [float(s_px), max(0, s_px - delta_px), min(line.length, s_px + delta_px)]))
     t = b - a
     t /= max(np.linalg.norm(t), 1e-12)
     return p, t, np.array([-t[1], t[0]])
@@ -155,7 +147,7 @@ def skeleton_gap_inventory(line, raw, known, crosswalk, pixel_size_m, config=Non
             np.arange(0, line.length * scale, cfg["gap_sample_m"]), line.length * scale
         ]
     )
-    xy = np.array([line.interpolate(float(v / scale)).coords[0] for v in s])
+    xy = shapely.get_coordinates(shapely.line_interpolate_point(line, s / scale))
     inside = sample_mask(raw, xy)
     valid = sample_mask(known, xy)
     crossing = sample_mask(crosswalk, xy)
@@ -525,7 +517,7 @@ def single_width_model(sections, groups, query):
     return pred, dict(reason="")
 
 
-def whole_mask_axes_and_sections(raw, known, step_px=10.0):
+def whole_mask_axes_and_sections(raw, known, step_px=10.0, line=None, max_distance=None):
     count, labels, stats, _ = cv2.connectedComponentsWithStats(raw.astype(np.uint8), 8)
     pieces = []
     records = []
@@ -533,6 +525,8 @@ def whole_mask_axes_and_sections(raw, known, step_px=10.0):
     for label in range(1, count):
         x, y, w, h, area = stats[label]
         if area < 80:
+            continue
+        if line is not None and max_distance is not None and shapely.box(x - 0.5, y - 0.5, x + w - 0.5, y + h - 0.5).distance(line) > max_distance:
             continue
         component = labels[y : y + h, x : x + w] == label
         polygon = translate(
@@ -554,22 +548,29 @@ def whole_mask_axes_and_sections(raw, known, step_px=10.0):
             bx = poly.bounds
             radius = np.hypot(bx[2] - bx[0], bx[3] - bx[1]) + 2
             for branch, path in enumerate(merged):
-                for number, d in enumerate(
-                    np.arange(0, float(path.length) + 1e-9, step_px)
-                ):
-                    center, tangent, normal = section_frame(path, float(d), 3.0)
-                    if (
-                        not sample_mask(raw, center[None, :])[0]
-                        or not sample_mask(known, center[None, :])[0]
-                    ):
+                distances = np.arange(0, float(path.length) + 1e-9, step_px)
+                positions = np.column_stack((distances, np.maximum(0, distances - 3.0), np.minimum(path.length, distances + 3.0)))
+                points = shapely.get_coordinates(shapely.line_interpolate_point(path, positions.ravel())).reshape(-1, 3, 2)
+                centers = points[:, 0]
+                tangents = points[:, 2] - points[:, 1]
+                lengths = np.sqrt((tangents[:, None, :] @ tangents[:, :, None])[:, 0, 0])
+                tangents /= np.maximum(lengths, 1e-12)[:, None]
+                normals = np.column_stack((-tangents[:, 1], tangents[:, 0]))
+                visible = sample_mask(raw, centers).astype(bool) & sample_mask(known, centers).astype(bool)
+                rays = shapely.linestrings(np.stack((centers - radius * normals, centers + radius * normals), axis=1))
+                center_points = shapely.points(centers)
+                if line is not None and max_distance is not None:
+                    visible &= shapely.distance(center_points, line) <= max_distance
+                intersections = np.empty(len(rays), dtype=object)
+                intersections[visible] = shapely.intersection(poly, rays[visible])
+                for number, d in enumerate(distances):
+                    if not visible[number]:
                         continue
-                    ray = LineString(
-                        [center - radius * normal, center + radius * normal]
-                    )
+                    center, tangent, normal = centers[number], tangents[number], normals[number]
                     cuts = [
                         v
-                        for v in iter_lines_from_intersection(poly.intersection(ray))
-                        if v.length > 1e-7 and v.distance(Point(center)) < 1e-7
+                        for v in iter_lines_from_intersection(intersections[number])
+                        if v.length > 1e-7 and v.distance(center_points[number]) < 1e-7
                     ]
                     if not cuts:
                         continue
@@ -594,12 +595,12 @@ def whole_mask_axes_and_sections(raw, known, step_px=10.0):
 
 def restore_mask_gaps(mask_mosaic, line, known, pixel_size_m=0.08):
     rgb = np.array(mask_mosaic.convert("RGB"))
-    raw = np.all(rgb == [61, 61, 245], axis=2) & known
-    crosswalk = np.all(rgb == [255, 4, 4], axis=2)
+    raw = cv2.inRange(rgb, (61, 61, 245), (61, 61, 245)).astype(bool) & known
+    crosswalk = cv2.inRange(rgb, (255, 4, 4), (255, 4, 4)).astype(bool)
     gaps, _ = skeleton_gap_inventory(line, raw, known, crosswalk, pixel_size_m)
     if not gaps:
         return mask_mosaic, []
-    pieces, _, initial = whole_mask_axes_and_sections(raw, known)
+    pieces, _, initial = whole_mask_axes_and_sections(raw, known, line=line, max_distance=max(SIMPLE_CFG["association_m"] / pixel_size_m, 2.0))
     sections = associate_initial_sections(initial, line, pixel_size_m)
     additions = np.zeros_like(raw)
     report = []
